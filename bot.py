@@ -249,6 +249,41 @@ def ensure_today_reset():
         save_state(STATE)
 
 
+def apply_restore_seed():
+    """Якщо бот стартував з порожнім станом (новий диск після деплою), а в змінній
+    RESTORE_STATE лежить збережений знімок (JSON) — відновлює з нього групу,
+    зареєстрованих працівників та історію змін. Поточна зміна і стан дня
+    відновлюються, лише якщо знімок зроблено сьогодні."""
+    raw = os.environ.get("RESTORE_STATE", "").strip()
+    if not raw or STATE.get("chat_id") is not None:
+        return
+    try:
+        if raw.startswith("{"):
+            seed = json.loads(raw)
+        else:  # знімок, стиснутий gzip і закодований base64
+            import base64
+            import gzip
+            seed = json.loads(gzip.decompress(base64.b64decode(raw)).decode("utf-8"))
+    except Exception as e:
+        log.error("RESTORE_STATE не вдалось прочитати: %s", e)
+        return
+    for key in ("chat_id", "thread_id", "menu_message_id", "users", "activity_text",
+                "segments", "log", "next_id"):
+        if seed.get(key) is not None:
+            STATE[key] = seed[key]
+    if seed.get("seed_date") == today_str():
+        for key in ("today_date", "current_session", "second_session", "shift_started_at",
+                    "last_fatigue_slot", "last_report_week"):
+            if key in seed:
+                STATE[key] = seed[key]
+    save_state(STATE)
+    log.info("Стан відновлено з RESTORE_STATE: %d працівників, %d відрізків змін",
+             len(STATE.get("users", {})), len(STATE.get("segments", [])))
+
+
+apply_restore_seed()
+
+
 async def require_chat(update: Update) -> bool:
     if STATE["chat_id"] is None:
         await update.message.reply_text(
