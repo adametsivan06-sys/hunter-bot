@@ -98,6 +98,7 @@ ALERTS_API_TOKEN = os.environ.get("ALERTS_API_TOKEN", "")
 ALERTS_REGION_UID = os.environ.get("ALERTS_REGION_UID", "31")  # 31 = м. Київ
 FATIGUE_INTERVAL_HOURS = 4       # раз на скільки годин питати "чи не втомився хантер"
 AUTO_END_HOUR = 22               # година, після якої бот сам завершує активну зміну
+CHECKIN_CONFIRM_MINUTES = 15     # скільки хвилин чекати на «так, на місці», перш ніж повідомити групу
 AIR_RAID_AUTO_OFF_HOURS = 3      # через скільки годин бот сам знімає тривогу, якщо забули натиснути "Відбій"
 SURVEY_MIN_MINUTES = 120         # опитування отримують лише ті, чий відрізок зміни тривав не менше 2 годин
 OWNER_ID = os.environ.get("OWNER_ID", "").strip()   # твій Telegram ID (дізнатись: /myid) — для тижневого звіту
@@ -328,13 +329,15 @@ def do_transfer(slot, name):
     session["employee"] = name
     session["seg_start"] = ts
     session["last_check_in"] = ts
+    session["pending_checkin"] = None  # нового хантера за питання попереднього не сваримо
     save_state(STATE)
     return ts
 
 
-def do_end(slot):
+def do_end(slot, end_ts=None):
+    """end_ts — час завершення (за замовч. зараз); автозавершення передає 22:00 дня зміни."""
     session = get_session(slot)
-    end_ts = now_iso()
+    end_ts = end_ts or now_iso()
     duration = (parse_iso(end_ts) - parse_iso(session["start_time"])).total_seconds()
     close_segment(slot, session, end_ts)
     STATE["log"].insert(0, {**session, "end_time": end_ts, "slot": slot})
@@ -764,6 +767,7 @@ async def set_air_raid(context: ContextTypes.DEFAULT_TYPE, active: bool, source:
         # скидаємо таймер "чи на місці", щоб одразу після відбою не прилетіло нагадування
         for _, s in active_sessions():
             s["last_check_in"] = now_iso()
+            s["pending_checkin"] = None  # питання до тривоги вже неактуальне
         STATE["last_missing_alert"] = None
         save_state(STATE)
         if source == "timeout":
@@ -1033,12 +1037,17 @@ async def on_checkin_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session = get_session(slot)
     if session:
         session["last_check_in"] = now_iso()
+        pending = session.get("pending_checkin") or {}
+        session["pending_checkin"] = None
         st = session.setdefault("stats", {}).setdefault(session["employee"], {"sent": 0, "ok": 0})
         st["ok"] += 1
         save_state(STATE)
         await query.edit_message_text(
             f"✅ Підтверджено: {session['employee']} на місці й проінформував покупців."
         )
+        if pending.get("alerted"):
+            # група вже отримала попередження — повідомляємо, що все гаразд
+            await announce(context, f"✅ {session['employee']} підтвердив(ла), що на місці.", mention=session["employee"])
     else:
         await query.edit_message_text("Hunter вже не активний.")
 
@@ -1296,9 +1305,10 @@ def build_report(start, end):
     checks = {}
     for sess in sessions:
         for emp, st in sess.get("stats", {}).items():
-            c = checks.setdefault(emp, {"sent": 0, "ok": 0})
+            c = checks.setdefault(emp, {"sent": 0, "ok": 0, "missed": 0})
             c["sent"] += st["sent"]
             c["ok"] += st["ok"]
+            c["missed"] += st.get("missed", 0)
 
     per = {}
     for g in segs:
@@ -1324,6 +1334,8 @@ def build_report(start, end):
         c = checks.get(emp)
         if c and c["sent"]:
             extra.append(f"«ти на місці?» {c['ok']}/{c['sent']}")
+            if c["missed"]:
+                extra.append(f"⚠️ не підтвердив(ла) вчасно: {c['missed']}")
         sp = sv_per.get(emp)
         if sp:
             extra.append(f"опитування {sp['done']}/{sp['all']}")
@@ -1397,18 +1409,26 @@ async def check_session(context: ContextTypes.DEFAULT_TYPE, slot: str, session: 
     label = slot_label(slot)
     sfx = "2" if slot == "second" else ""
 
-    # авто-завершення після 22:00 — працівники інколи забувають закрити зміну вручну
-    if now.hour >= AUTO_END_HOUR:
-        who = session["employee"]
-        _, duration = do_end(slot)
-        await announce(
-            context,
-            f"🔴 Зміну автоматично завершено о {AUTO_END_HOUR}:00 ({who}){label}. "
-            f"Тривалість: {fmt_duration(duration)}\n"
-            f"⚠️ Не забувай завершувати хантерство вручну наступного разу.",
-        )
-        await ensure_pinned_menu(context)
-        return
+    # хантер не підтвердив «ти на місці?» — повідомляємо групу (один раз на кожне питання)
+    pending = session.get("pending_checkin")
+    if pending and not pending.get("alerted"):
+        waited = (now - parse_iso(pending["sent_at"])).total_seconds()
+        if waited >= CHECKIN_CONFIRM_MINUTES * 60:
+            who = pending["employee"]
+            await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=STATE.get("thread_id"),
+                text=(
+                    f"⚠️ {tag(who)} не підтвердив(ла) «ти на місці?»{label} "
+                    f"вже {CHECKIN_CONFIRM_MINUTES} хв (питання о {fmt_time(pending['sent_at'])}).\n"
+                    f"Перевірте, чи є хантер у залі."
+                ),
+                parse_mode="HTML",
+            )
+            pending["alerted"] = True
+            st = session.setdefault("stats", {}).setdefault(who, {"sent": 0, "ok": 0})
+            st["missed"] = st.get("missed", 0) + 1
+            save_state(STATE)
 
     elapsed = (now - parse_iso(session["last_check_in"])).total_seconds()
     threshold = STATE["interval_hours"] * 3600
@@ -1430,6 +1450,7 @@ async def check_session(context: ContextTypes.DEFAULT_TYPE, slot: str, session: 
         # позначаємо момент відправки нагадування, щоб не дублювати його
         # щохвилини, поки хантер не підтвердить кнопкою
         session["last_check_in"] = now_iso()
+        session["pending_checkin"] = {"employee": session["employee"], "sent_at": session["last_check_in"]}
         st = session.setdefault("stats", {}).setdefault(session["employee"], {"sent": 0, "ok": 0})
         st["sent"] += 1
         save_state(STATE)
@@ -1469,10 +1490,37 @@ async def check_session(context: ContextTypes.DEFAULT_TYPE, slot: str, session: 
             save_state(STATE)
 
 
+async def auto_end_sessions(context: ContextTypes.DEFAULT_TYPE, now: datetime):
+    """Завершує зміни після 22:00, а також ті, що лишились відкритими з минулих днів
+    (бот був вимкнений, або вночі тривала тривога). Час завершення — 22:00 дня, коли
+    зміна почалась, щоб у звіт не потрапили зайві години. Працює і під час тривоги."""
+    ended = False
+    for slot, session in active_sessions():
+        started = parse_iso(session["start_time"])
+        if now.hour < AUTO_END_HOUR and started.date() >= now.date():
+            continue
+        cutoff = started.replace(hour=AUTO_END_HOUR, minute=0, second=0, microsecond=0)
+        end_dt = max(min(now, cutoff), parse_iso(session.get("seg_start") or session["start_time"]))
+        who = session["employee"]
+        _, duration = do_end(slot, end_ts=end_dt.isoformat())
+        day = "" if started.date() == now.date() else f" {started:%d.%m}"
+        await announce(
+            context,
+            f"🔴 Зміну автоматично завершено о {AUTO_END_HOUR}:00{day} ({who}){slot_label(slot)}. "
+            f"Тривалість: {fmt_duration(duration)}\n"
+            f"⚠️ Не забувай завершувати хантерство вручну наступного разу.",
+        )
+        ended = True
+    if ended:
+        await ensure_pinned_menu(context)
+
+
 async def periodic_check(context: ContextTypes.DEFAULT_TYPE):
     ensure_today_reset()
     if STATE["chat_id"] is None:
         return
+    # автозавершення — до перевірки тривоги, бо тривога не повинна тримати зміну відкритою
+    await auto_end_sessions(context, datetime.now(TZ))
     # якщо про відбій забули — знімаємо тривогу самі, інакше всі нагадування стоять на паузі
     await maybe_expire_air_raid(context)
     if STATE.get("air_raid_active"):
